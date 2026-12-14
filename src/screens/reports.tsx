@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { OperationalReports } from '@/components/OperationalReports';
 import { useFocusEffect } from '@/src/navigation/navigation';
 import { useSQLiteContext } from '@/src/native/database';
 import { File, Paths } from '@/src/native/platform';
@@ -104,6 +105,7 @@ export default function ReportsScreen() {
       <Text style={styles.section}>Ventas del periodo</Text><View style={styles.row}>{metric('Ventas netas', money(report.salesCents), `${money(report.refundsCents)} en devoluciones`)}{metric('Tickets', String(report.tickets))}</View><View style={styles.row}>{metric('Costo neto vendido', money(report.costCents))}{metric('Margen bruto estimado', money(report.salesCents - report.costCents))}</View><View style={styles.row}>{metric('Ventas a crédito netas', money(report.creditCents))}{metric('Compras', money(report.purchasesCents), `${report.purchaseCount} documentos`)}</View>
       <Text style={styles.section}>Estado actual</Text><View style={styles.row}>{metric('Productos activos', String(report.products))}{metric('Stock bajo', String(report.lowStock))}</View><View style={styles.row}>{metric('Valor del inventario', money(report.stockValueCents))}{metric('Saldo por cobrar', money(report.receivablesCents))}</View><View style={styles.row}>{metric('Cuentas por pagar', money(report.payablesCents))}</View>
       <Text style={styles.section}>Desglose diario</Text>{report.days.length ? report.days.map(dayLine) : <Text style={styles.subtitle}>Sin ventas ni compras registradas en este periodo.</Text>}
+      <OperationalReports from={rangeFrom} to={rangeTo} />
       <Text style={styles.note}>El margen bruto estimado resta el costo neto de las ventas; no descuenta gastos operativos ni impuestos. El inventario y los saldos son una fotografía actual, aunque elijas un periodo anterior.</Text>
     </> : null}
   </ScrollView>;

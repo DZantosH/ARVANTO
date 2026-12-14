@@ -1,5 +1,11 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import { Alert, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, type TextInputProps, View } from 'react-native';
+import { ProductExtrasEditor, type ProductExtrasDraft } from './ProductExtrasEditor';
+import { useSQLiteContext } from '@/src/native/database';
+import { getProductUnits } from '@/src/database/operationsRepository';
+import { getActiveSuppliers, type Supplier } from '@/src/database/businessRepository';
+import { parseCurrencyToCents } from '@/src/domain/money';
+import { native } from '@/src/native/platform';
 import { useAppTheme } from '@/src/ui/ThemeProvider';
 import { validateProductForm, type ProductFormErrors, type ProductFormValues } from '@/src/domain/productValidation';
 import type { Product, ProductInput } from '@/src/database/productsRepository';
@@ -22,6 +28,9 @@ export function ProductFormModal({ visible, product, onClose, onSave, onSetActiv
   const [formError, setFormError] = useState('');
   const [saving, setSaving] = useState(false);
   const isNew = product === null;
+  const db=useSQLiteContext(); const [suppliers,setSuppliers]=useState<Supplier[]>([]);const [extrasLoaded,setExtrasLoaded]=useState(false);
+  const [extras,setExtras]=useState<ProductExtrasDraft>({category:product?.category??'',brand:product?.brand??'',location:product?.location??'',supplierId:product?.supplier_id??null,units:[]});
+  useEffect(()=>{let active=true;void Promise.all([getActiveSuppliers(db),product?getProductUnits(db,product.id):Promise.resolve([])]).then(([list,units])=>{if(active){setSuppliers(list);setExtras(current=>({...current,units:units.map(u=>({name:u.name,factor:String(u.factor),price:(u.price_cents/100).toFixed(2)}))}));setExtrasLoaded(true);}}).catch(()=>{if(active)setFormError('No se pudieron cargar las presentaciones. Cierra y vuelve a abrir el formulario.');});return()=>{active=false;};},[db,product]);
 
   const [values, setValues] = useState<ProductFormValues>(() => product ? {
     name: product.name,
@@ -53,7 +62,8 @@ export function ProductFormModal({ visible, product, onClose, onSave, onSetActiv
     }
     setSaving(true);
     try {
-      await onSave(result.value);
+      const extraUnits=extras.units.map(u=>({name:u.name.trim(),factor:Number(u.factor.replace(',','.')),price_cents:parseCurrencyToCents(u.price)}));
+      await onSave({...result.value,category:extras.category,brand:extras.brand,location:extras.location,supplierId:extras.supplierId,extraUnits});
       onClose();
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
@@ -111,6 +121,7 @@ export function ProductFormModal({ visible, product, onClose, onSave, onSetActiv
           <Field label="Nombre del producto *" value={values.name} onChangeText={(value) => updateValue('name', value)} error={errors.name} placeholder="Ej. Cemento gris 50 kg" maxLength={140} returnKeyType="next" />
           <Field label="Clave / SKU" value={values.sku} onChangeText={(value) => updateValue('sku', value)} error={errors.sku} placeholder="Opcional, debe ser única" autoCapitalize="characters" maxLength={60} returnKeyType="next" />
           <Field label="Código de barras" value={values.barcode ?? ''} onChangeText={(value) => updateValue('barcode', value)} error={errors.barcode} placeholder="Escanea o escribe el código" maxLength={100} returnKeyType="next" />
+          <Pressable accessibilityRole="button" disabled={saving} onPress={() => { void native.scanBarcode().then((code) => { if (code) updateValue('barcode', code); }).catch(() => setFormError('No se pudo abrir el escáner. Revisa el permiso de cámara.')); }} style={styles.cancelButton}><Text style={styles.cancelText}>Escanear código con cámara</Text></Pressable>
           <Field label="Descripción" value={values.description} onChangeText={(value) => updateValue('description', value)} error={errors.description} placeholder="Marca, presentación u otros detalles" multiline maxLength={500} />
 
           <View style={styles.twoColumns}>
@@ -148,6 +159,7 @@ export function ProductFormModal({ visible, product, onClose, onSave, onSetActiv
             )}
           </View>
 
+          <ProductExtrasEditor value={extras} onChange={setExtras} suppliers={suppliers} />
           {formError ? <Text accessibilityRole="alert" style={styles.formError}>{formError}</Text> : null}
 
           {product ? (
@@ -161,7 +173,7 @@ export function ProductFormModal({ visible, product, onClose, onSave, onSetActiv
           <Pressable accessibilityRole="button" disabled={saving} onPress={onClose} style={styles.cancelButton}>
             <Text style={styles.cancelText}>Cancelar</Text>
           </Pressable>
-          <Pressable accessibilityRole="button" disabled={saving} onPress={() => void save()} style={[styles.saveButton, saving && styles.disabled]}>
+          <Pressable accessibilityRole="button" disabled={saving || !extrasLoaded} onPress={() => void save()} style={[styles.saveButton, saving && styles.disabled]}>
             <Text style={styles.saveText}>{saving ? 'Guardando…' : isNew ? 'Guardar producto' : 'Guardar cambios'}</Text>
           </Pressable>
         </View>

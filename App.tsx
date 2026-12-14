@@ -7,7 +7,8 @@ import { ThemeProvider, useAppTheme } from './src/ui/ThemeProvider';
 import { AuthProvider, useAuth } from './src/ui/AuthProvider';
 import { SQLiteProvider } from './src/native/database';
 import { migrateDatabase } from './src/database/migrations';
-import { navigationRef, type RootRoutes } from './src/navigation/navigation';
+import { navigationRef, type RootRoutes, type TabRoutes } from './src/navigation/navigation';
+import { ProfileHeader } from './components/ProfileButton';
 import Access from './src/screens/access';
 import Dashboard from './src/screens/(tabs)/index';
 import Products from './src/screens/(tabs)/products';
@@ -24,17 +25,16 @@ import Users from './src/screens/users';
 import Audit from './src/screens/audit';
 
 const Stack = createNativeStackNavigator<RootRoutes>();
-const Tabs = createBottomTabNavigator();
+const Tabs = createBottomTabNavigator<TabRoutes>();
 const icon = (glyph: string) => function TabIcon({ color }: { color: string }) { return <Text style={{ color, fontSize: 20 }}>{glyph}</Text>; };
 function MainTabs() {
-  const { theme } = useAppTheme(); const { user } = useAuth();
-  return <Tabs.Navigator screenOptions={{ headerShown: false, tabBarActiveTintColor: theme.colors.primaryText, tabBarInactiveTintColor: theme.colors.muted, tabBarStyle: { backgroundColor: theme.colors.navigation }, tabBarLabelStyle: { fontSize: 11, fontWeight: '700' } }}>
-    <Tabs.Screen name="index" component={Dashboard} options={{ title: 'Inicio', tabBarIcon: icon('⌂') }} />
-    <Tabs.Screen name="products" component={Products} options={{ title: 'Productos', tabBarIcon: icon('▦') }} />
+  const { theme } = useAppTheme();
+  // Stable screen components keep the sale and its cart mounted while navigating.
+  return <Tabs.Navigator backBehavior="history" screenOptions={{ headerShown: true, header: () => <ProfileHeader />, headerStyle: { height: 56 }, tabBarActiveTintColor: theme.colors.primaryText, tabBarInactiveTintColor: theme.colors.muted, tabBarStyle: { backgroundColor: theme.colors.navigation }, tabBarLabelStyle: { fontSize: 11, fontWeight: '700' } }}>
+    <Tabs.Screen name="index" component={Dashboard} options={{ title: 'Inicio', headerShown: false, tabBarIcon: icon('⌂') }} />
     <Tabs.Screen name="sale" component={Sale} options={{ title: 'Venta', tabBarIcon: icon('＋') }} />
+    <Tabs.Screen name="products" component={Products} options={{ title: 'Productos', tabBarIcon: icon('▦') }} />
     <Tabs.Screen name="cash" component={Cash} options={{ title: 'Caja', tabBarIcon: icon('◷') }} />
-    {user?.role !== 'cashier' ? <Tabs.Screen name="backup" component={Backup} options={{ title: 'Respaldo', tabBarIcon: icon('↥') }} /> : null}
-    <Tabs.Screen name="settings" component={Settings} options={{ title: 'Ajustes', tabBarIcon: icon('⚙') }} />
   </Tabs.Navigator>;
 }
 function AppNavigation() {
@@ -45,8 +45,10 @@ function AppNavigation() {
     <Stack.Navigator screenOptions={{ headerShown: false }}>
       {!user ? <Stack.Screen name="access" component={Access} /> : <>
         <Stack.Screen name="Main" component={MainTabs} />
+        <Stack.Screen name="settings" component={Settings} options={{ headerShown: true, title: 'Perfil y ajustes' }} />
         <Stack.Screen name="customers" component={Customers} options={{ headerShown: true, title: 'Clientes' }} />
         {user.role !== 'cashier' ? <>
+          <Stack.Screen name="backup" component={Backup} options={{ headerShown: true, title: 'Respaldos locales' }} />
           <Stack.Screen name="inventory" component={Inventory} options={{ headerShown: true, title: 'Inventario' }} />
           <Stack.Screen name="inventory-count" component={InventoryCount} options={{ headerShown: true, title: 'Conteo físico' }} />
           <Stack.Screen name="purchases" component={Purchases} options={{ headerShown: true, title: 'Compras' }} />

@@ -1,0 +1,22 @@
+import { printAsync, printToFileAsync, shareAsync } from '@/src/native/platform';
+import type { CashReceipt, CreditReceipt } from '@/src/database/operationsRepository';
+import type { BusinessSettings } from '@/src/database/settingsRepository';
+import type { Customer, getCustomerAccountHistory } from '@/src/database/businessRepository';
+import { formatCurrencyFromCents as money } from '@/src/domain/money';
+const esc = (value: string | number) => String(value).replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c] ?? c);
+const date = (value: string) => esc(new Date(value).toLocaleString('es-MX'));
+const row = (label: string, value: string | number) => `<tr><td>${esc(label)}</td><td class="amount">${esc(value)}</td></tr>`;
+function page(title: string, business: BusinessSettings, body: string, thermal = true) { return `<!doctype html><html lang="es"><head><meta charset="utf-8"><style>@page{size:${thermal ? '80mm auto' : 'A4'};margin:${thermal ? '4mm' : '15mm'}}body{font:12px sans-serif;color:#111;${thermal ? 'width:72mm;margin:auto;' : ''}}h1,h2{text-align:center;font-size:18px}table{width:100%;border-collapse:collapse}td,th{padding:5px 2px;border-bottom:1px dashed #888;text-align:left}.amount{text-align:right}.center{text-align:center;white-space:pre-wrap}</style></head><body><h1>${esc(business.business_name)}</h1><div class="center">${esc([business.tax_id,business.phone,business.address].filter(Boolean).join('\n'))}</div><h2>${esc(title)}</h2>${body}<p class="center">${esc(business.receipt_footer)}</p></body></html>`; }
+export async function printCashReceipt(receipt: CashReceipt, business: BusinessSettings) {
+  const s = receipt.session;
+  const methods = receipt.byMethod.map((p) => row(`Cobros ${p.method === 'cash' ? 'efectivo' : p.method === 'card' ? 'tarjeta' : 'transferencia'}`, money(p.amount_cents))).join('');
+  await printAsync({ html: page('CORTE DE CAJA', business, `<p>Folio: ${esc(s.id)}<br>Apertura: ${date(s.opened_at)} · ${esc(s.opened_by)}<br>Cierre: ${date(s.closed_at!)} · ${esc(s.closed_by ?? '')}</p><table>${row('Fondo inicial',money(s.opening_cash_cents))}${methods}${row('Entradas de efectivo',money(receipt.cashIn))}${row('Salidas de efectivo (incluye reembolsos)',money(receipt.cashOut))}${row('Reembolsos efectivo',money(receipt.refunds.cash))}${row('Reembolsos tarjeta',money(receipt.refunds.card))}${row('Reembolsos transferencia',money(receipt.refunds.transfer))}${row('Efectivo esperado',money(s.expected_cash_cents ?? 0))}${row('Efectivo contado',money(s.counted_cash_cents ?? 0))}${row('Diferencia (+sobrante / −faltante)',money(s.difference_cents ?? 0))}</table>${receipt.reconstructed ? '<p>Desglose reconstruido de registros históricos; el arqueo es el guardado al cierre.</p>' : ''}`) });
+}
+export async function printCreditReceipt(receipt: CreditReceipt, business: BusinessSettings) {
+  await printAsync({ html: page('RECIBO DE ABONO',business,`<p>Folio: ${esc(receipt.id)}<br>Cliente: ${esc(receipt.customer_name)}<br>${date(receipt.created_at)} · ${esc(receipt.created_by)}</p><table>${row('Método',receipt.method === 'cash' ? 'Efectivo' : receipt.method === 'card' ? 'Tarjeta' : 'Transferencia')}${receipt.balance_before_cents !== null ? row('Saldo anterior',money(receipt.balance_before_cents)) : ''}${row('Abono',money(receipt.amount_cents))}${receipt.balance_after_cents !== null ? row('Saldo después del abono',money(receipt.balance_after_cents)) : ''}</table><p>${esc(receipt.note)}</p>${receipt.balance_before_cents === null ? '<p>Abono histórico sin fotografía de saldos.</p>' : ''}`) });
+}
+export async function shareCustomerStatement(customer: Customer, history: Awaited<ReturnType<typeof getCustomerAccountHistory>>, business: BusinessSettings) {
+  const body = `<p>Cliente: ${esc(customer.name)}<br>Generado: ${date(new Date().toISOString())}</p><table>${row('Saldo actual',money(customer.balance_cents))}</table><h2>Historial de compras</h2><table>${history.sales.map((s) => row(`#${s.ticket_number} · ${s.status === 'cancelled' ? 'Cancelada' : 'Completada'}`, money(s.total_cents))).join('')}</table><h2>Movimientos de crédito</h2><table>${history.movements.map((m) => row(`${new Date(m.created_at).toLocaleDateString('es-MX')} · ${m.description}`, `${m.kind === 'charge' ? '+' : '−'}${money(m.amount_cents)}`)).join('')}</table>`;
+  const file = await printToFileAsync({ html: page('ESTADO DE CUENTA',business,body,false) });
+  await shareAsync(file.uri,{ mimeType:'application/pdf',dialogTitle:'Compartir estado de cuenta' });
+}

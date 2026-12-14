@@ -33,15 +33,15 @@ export async function adjustInventory(db: SQLiteDatabase, productId: string, del
   });
 }
 
-export async function getCustomers(db: SQLiteDatabase, query = '') {
+export async function getCustomers(db: SQLiteDatabase, query = '', activeOnly = false) {
   const term = `%${query.trim().replace(/[!%_]/g, '!$&')}%`;
   return db.getAllAsync<Customer>(
     `SELECT c.id, c.name, c.phone, c.email, c.address, c.credit_limit_cents, c.is_active,
       COALESCE((SELECT SUM(s.credit_cents) FROM sales s WHERE s.customer_id = c.id AND s.status = 'completed'), 0) -
       COALESCE((SELECT SUM(r.credit_refund_cents) FROM sale_returns r JOIN sales s ON s.id=r.sale_id WHERE s.customer_id=c.id AND s.status='completed'), 0) -
       COALESCE((SELECT SUM(cp.amount_cents) FROM credit_payments cp WHERE cp.customer_id = c.id), 0) AS balance_cents
-     FROM customers c WHERE c.name LIKE ? ESCAPE '!' OR c.phone LIKE ? ESCAPE '!'
-     ORDER BY c.is_active DESC, c.name COLLATE NOCASE LIMIT 100`, term, term,
+     FROM customers c WHERE (?=0 OR c.is_active=1) AND (c.name LIKE ? ESCAPE '!' OR c.phone LIKE ? ESCAPE '!')
+     ORDER BY c.is_active DESC, c.name COLLATE NOCASE LIMIT 100`, activeOnly ? 1 : 0, term, term,
   );
 }
 
@@ -69,12 +69,12 @@ export async function updateCustomer(db: SQLiteDatabase, id: string, values: { n
   });
 }
 
-export async function getCustomerAccountHistory(db: SQLiteDatabase, customerId: string) {
+export async function getCustomerAccountHistory(db: SQLiteDatabase, customerId: string, complete = false) {
   const sales = await db.getAllAsync<{ id: string; ticket_number: number; status: 'completed' | 'cancelled'; total_cents: number; credit_cents: number; created_at: string; items: string; returned_cents: number }>(
     `SELECT s.id, s.ticket_number, s.status, s.total_cents, s.credit_cents, s.created_at,
        COALESCE((SELECT group_concat(si.product_name || ' × ' || printf('%g', si.quantity), ', ') FROM sale_items si WHERE si.sale_id=s.id),'') AS items,
        COALESCE((SELECT SUM(r.refund_cents) FROM sale_returns r WHERE r.sale_id=s.id),0) AS returned_cents
-     FROM sales s WHERE s.customer_id=? ORDER BY s.created_at DESC LIMIT 100`, customerId,
+     FROM sales s WHERE s.customer_id=? ORDER BY s.created_at DESC ${complete?'':'LIMIT 100'}`, customerId,
   );
   const movements = await db.getAllAsync<{ id: string; kind: 'charge' | 'payment' | 'return'; amount_cents: number; description: string; method: string; created_at: string; created_by: string }>(
     `SELECT id, kind, amount_cents, description, method, created_at, created_by FROM (
@@ -90,13 +90,14 @@ export async function getCustomerAccountHistory(db: SQLiteDatabase, customerId: 
          CASE WHEN trim(cp.note)='' THEN 'Abono a cuenta' ELSE cp.note END AS description,
          cp.method, cp.created_at, cp.created_by
        FROM credit_payments cp WHERE cp.customer_id=?
-     ) ORDER BY created_at DESC LIMIT 200`, customerId, customerId, customerId,
+     ) ORDER BY created_at DESC ${complete?'':'LIMIT 200'}`, customerId, customerId, customerId,
   );
   return { sales, movements };
 }
 
 export async function addCreditPayment(db: SQLiteDatabase, customerId: string, method: 'cash' | 'card' | 'transfer', amountCents: number, note: string, createdBy = 'Administrador') {
   if (!Number.isSafeInteger(amountCents) || amountCents <= 0) throw new Error('El abono debe ser mayor a cero.');
+  const paymentId = Crypto.randomUUID();
   await db.withExclusiveTransactionAsync(async (txn) => {
     const session = await txn.getFirstAsync<{ id: string }>('SELECT id FROM cash_sessions WHERE closed_at IS NULL LIMIT 1');
     if (!session) throw new Error('Abre caja para registrar un abono.');
@@ -106,30 +107,33 @@ export async function addCreditPayment(db: SQLiteDatabase, customerId: string, m
        COALESCE((SELECT SUM(amount_cents) FROM credit_payments WHERE customer_id = ?), 0) AS balance`, customerId, customerId, customerId,
     );
     if (!customer || amountCents > customer.balance) throw new Error('El abono supera el saldo pendiente del cliente.');
-    await txn.runAsync('INSERT INTO credit_payments (id, customer_id, session_id, method, amount_cents, note, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)', Crypto.randomUUID(), customerId, session.id, method, amountCents, note.trim().slice(0, 160), createdBy);
+    await txn.runAsync('INSERT INTO credit_payments (id, customer_id, session_id, method, amount_cents, note, created_by,balance_before_cents,balance_after_cents) VALUES (?, ?, ?, ?, ?, ?, ?,?,?)', paymentId, customerId, session.id, method, amountCents, note.trim().slice(0, 160), createdBy,customer.balance,customer.balance-amountCents);
   });
+  return paymentId;
 }
 
 export async function getActiveSuppliers(db: SQLiteDatabase) {
   return db.getAllAsync<Supplier & { balance_cents: number }>(
     `SELECT s.id, s.name, s.phone, s.email,
-      COALESCE((SELECT SUM(p.total_cents) FROM purchases p WHERE p.supplier_id=s.id AND p.is_legacy=0),0) -
+      COALESCE((SELECT SUM(p.total_cents) FROM purchases p WHERE p.supplier_id=s.id AND p.is_legacy=0 AND p.cancelled_at IS NULL),0) -
       COALESCE((SELECT SUM(sp.amount_cents) FROM supplier_payments sp WHERE sp.supplier_id=s.id),0) AS balance_cents
      FROM suppliers s ORDER BY s.name COLLATE NOCASE`,
   );
 }
 
-export async function getActiveProductOptions(db: SQLiteDatabase) {
-  return db.getAllAsync<ProductOption>('SELECT id, name, sku, barcode, unit_name, cost_cents, stock_quantity FROM products WHERE is_active = 1 ORDER BY name COLLATE NOCASE LIMIT 500');
+export async function getActiveProductOptions(db: SQLiteDatabase, query = '', offset = 0) {
+  const term = `%${query.trim().replace(/[!%_]/g, '!$&')}%`;
+  return db.getAllAsync<ProductOption>("SELECT id,name,sku,barcode,unit_name,cost_cents,stock_quantity FROM products WHERE is_active=1 AND is_quick=0 AND tracks_stock=1 AND (name LIKE ? ESCAPE '!' OR sku LIKE ? ESCAPE '!' OR barcode LIKE ? ESCAPE '!') ORDER BY name COLLATE NOCASE,id LIMIT 51 OFFSET ?", term, term, term, Math.max(0, Math.trunc(offset)));
 }
 
 export async function getLowStockProducts(db: SQLiteDatabase) {
   return db.getAllAsync<{ id: string; name: string; sku: string | null; barcode: string | null; stock_quantity: number; minimum_stock: number; unit_name: string }>(
-    'SELECT id,name,sku,barcode,stock_quantity,minimum_stock,unit_name FROM products WHERE is_active=1 AND minimum_stock>0 AND stock_quantity<=minimum_stock ORDER BY (minimum_stock-stock_quantity) DESC,name COLLATE NOCASE LIMIT 100',
+    'SELECT id,name,sku,barcode,stock_quantity,minimum_stock,unit_name FROM products WHERE is_active=1 AND tracks_stock=1 AND is_quick=0 AND minimum_stock>0 AND stock_quantity<=minimum_stock ORDER BY (minimum_stock-stock_quantity) DESC,name COLLATE NOCASE LIMIT 100',
   );
 }
 
 export async function createSupplier(db: SQLiteDatabase, name: string, phone = '', email = '', actor?: AuditActor | null) {
+  validateSupplier(name, phone, email);
   const normalized = name.trim();
   if (normalized.length < 2 || normalized.length > 100) throw new Error('El proveedor debe tener entre 2 y 100 caracteres.');
   const id = Crypto.randomUUID();
@@ -137,6 +141,7 @@ export async function createSupplier(db: SQLiteDatabase, name: string, phone = '
     await txn.runAsync('INSERT INTO suppliers (id, name, phone, email) VALUES (?, ?, ?, ?)', id, normalized, phone.trim(), email.trim());
     await recordAuditEvent(txn, { actor, action: 'Proveedor creado', entityType: 'Proveedor', entityId: id, summary: normalized });
   });
+  return id;
 }
 
 export async function createPurchaseOrder(db: SQLiteDatabase, supplierId: string | null, reference: string, lines: { product: ProductOption; quantity: number; unitCostCents: number }[], createdBy = 'Administrador') {
@@ -161,11 +166,11 @@ export async function createPurchaseOrder(db: SQLiteDatabase, supplierId: string
   });
 }
 
-export async function receivePurchaseItems(db: SQLiteDatabase, purchaseId: string, lines: { itemId: string; quantity: number }[], receiptReference: string, createdBy = 'Administrador') {
+export async function receivePurchaseItems(db: SQLiteDatabase, purchaseId: string, lines: { itemId: string; quantity: number }[], receiptReference: string, createdBy = 'Administrador', newPrices: Record<string,number> = {}) {
   if (!lines.length) throw new Error('Indica al menos una cantidad por recibir.');
   if (lines.some((line) => !Number.isFinite(line.quantity) || line.quantity <= 0 || line.quantity > 1_000_000)) throw new Error('Las cantidades recibidas deben ser mayores a cero.');
   await db.withExclusiveTransactionAsync(async (txn) => {
-    const purchase = await txn.getFirstAsync<{ reference: string; status: string }>('SELECT reference, status FROM purchases WHERE id=?', purchaseId);
+    const purchase = await txn.getFirstAsync<{ reference: string; status: string }>('SELECT reference, status FROM purchases WHERE id=? AND cancelled_at IS NULL', purchaseId);
     if (!purchase || purchase.status === 'received') throw new Error('La compra ya fue recibida por completo o no existe.');
     const receiptId = Crypto.randomUUID();
     await txn.runAsync('INSERT INTO purchase_receipts (id, purchase_id, reference, created_by) VALUES (?, ?, ?, ?)', receiptId, purchaseId, receiptReference.trim().slice(0, 80), createdBy);
@@ -180,6 +185,7 @@ export async function receivePurchaseItems(db: SQLiteDatabase, purchaseId: strin
       await txn.runAsync('INSERT INTO purchase_receipt_items (id, receipt_id, purchase_item_id, product_id, quantity, unit_cost_cents) VALUES (?, ?, ?, ?, ?, ?)', Crypto.randomUUID(), receiptId, line.itemId, item.product_id, line.quantity, item.unit_cost_cents);
       await txn.runAsync('UPDATE purchase_items SET received_quantity=received_quantity+? WHERE id=?', line.quantity, line.itemId);
       await txn.runAsync('UPDATE products SET stock_quantity=stock_quantity+?, cost_cents=?, updated_at=strftime(\'%Y-%m-%dT%H:%M:%fZ\', \'now\') WHERE id=?', line.quantity, item.unit_cost_cents, item.product_id);
+      if(newPrices[line.itemId]!==undefined){const price=newPrices[line.itemId];if(!Number.isSafeInteger(price)||price<=0)throw new Error('Revisa el nuevo precio de venta.');await txn.runAsync('UPDATE products SET price_cents=? WHERE id=?',price,item.product_id);await recordAuditEvent(txn,{actor:{name:createdBy},action:'Precio revisado en recepción',entityType:'Producto',entityId:item.product_id,summary:`Precio ${price} centavos; costo ${item.unit_cost_cents}`});}
       await txn.runAsync('INSERT INTO inventory_movements (id, product_id, kind, quantity_delta, reference_id, reason, created_by) VALUES (?, ?, \'purchase\', ?, ?, ?, ?)', Crypto.randomUUID(), item.product_id, line.quantity, receiptId, `Recepción ${purchase.reference || purchaseId.slice(0, 8)}`, createdBy);
     }
     const remaining = await txn.getFirstAsync<{ items: number; complete: number }>(
@@ -196,7 +202,7 @@ export async function addSupplierPayment(db: SQLiteDatabase, purchaseId: string,
     if (!session) throw new Error('Abre caja para registrar un abono al proveedor.');
     const purchase = await txn.getFirstAsync<{ supplier_id: string | null; total_cents: number; paid_cents: number; reference: string }>(
       `SELECT p.supplier_id, p.total_cents, COALESCE(SUM(sp.amount_cents),0) AS paid_cents, p.reference
-       FROM purchases p LEFT JOIN supplier_payments sp ON sp.purchase_id=p.id WHERE p.id=? GROUP BY p.id`, purchaseId,
+       FROM purchases p LEFT JOIN supplier_payments sp ON sp.purchase_id=p.id WHERE p.id=? AND p.cancelled_at IS NULL GROUP BY p.id`, purchaseId,
     );
     if (!purchase?.supplier_id) throw new Error('La compra no está vinculada a un proveedor.');
     if (amountCents > purchase.total_cents - purchase.paid_cents) throw new Error('El abono supera el saldo pendiente de esta compra.');
@@ -206,8 +212,8 @@ export async function addSupplierPayment(db: SQLiteDatabase, purchaseId: string,
 }
 
 export async function getPurchaseDetails(db: SQLiteDatabase, purchaseId: string) {
-  const items = await db.getAllAsync<{ id: string; product_name: string; quantity: number; received_quantity: number; unit_cost_cents: number; line_total_cents: number; unit_name: string }>(
-    `SELECT i.id, i.product_name, i.quantity, i.received_quantity, i.unit_cost_cents, i.line_total_cents, p.unit_name
+  const items = await db.getAllAsync<{ id: string; product_id:string;current_price_cents:number;current_cost_cents:number; product_name: string; quantity: number; received_quantity: number; unit_cost_cents: number; line_total_cents: number; unit_name: string }>(
+    `SELECT i.id,i.product_id,p.price_cents current_price_cents,p.cost_cents current_cost_cents,i.product_name, i.quantity, i.received_quantity, i.unit_cost_cents, i.line_total_cents, p.unit_name
      FROM purchase_items i LEFT JOIN products p ON p.id=i.product_id WHERE i.purchase_id=? ORDER BY i.product_name COLLATE NOCASE`, purchaseId,
   );
   const payments = await db.getAllAsync<{ id: string; method: 'cash' | 'card' | 'transfer'; amount_cents: number; note: string; created_at: string; created_by: string }>(
@@ -224,10 +230,10 @@ export async function getPurchaseDetails(db: SQLiteDatabase, purchaseId: string)
 }
 
 export async function getPurchases(db: SQLiteDatabase) {
-  return db.getAllAsync<{ id: string; supplier_name: string | null; reference: string; total_cents: number; paid_cents: number; balance_cents: number; status: 'pending' | 'partial' | 'received'; created_at: string; items_count: number }>(
-    `SELECT p.id, s.name AS supplier_name, p.reference, p.total_cents, p.status, p.created_at,
+  return db.getAllAsync<{ id: string; supplier_name: string | null; reference: string; total_cents: number; paid_cents: number; balance_cents: number; status: 'pending' | 'partial' | 'received'; cancelled_at: string | null; created_at: string; items_count: number }>(
+    `SELECT p.id, s.name AS supplier_name, p.reference, p.total_cents, p.status,p.cancelled_at, p.created_at,
        CASE WHEN p.is_legacy=1 THEN p.total_cents ELSE COALESCE((SELECT SUM(sp2.amount_cents) FROM supplier_payments sp2 WHERE sp2.purchase_id=p.id),0) END AS paid_cents,
-       CASE WHEN p.is_legacy=1 THEN 0 ELSE p.total_cents - COALESCE((SELECT SUM(sp2.amount_cents) FROM supplier_payments sp2 WHERE sp2.purchase_id=p.id),0) END AS balance_cents,
+       CASE WHEN p.is_legacy=1 OR p.cancelled_at IS NOT NULL THEN 0 ELSE p.total_cents - COALESCE((SELECT SUM(sp2.amount_cents) FROM supplier_payments sp2 WHERE sp2.purchase_id=p.id),0) END AS balance_cents,
        COUNT(DISTINCT i.id) AS items_count
      FROM purchases p LEFT JOIN suppliers s ON s.id = p.supplier_id LEFT JOIN purchase_items i ON i.purchase_id = p.id LEFT JOIN supplier_payments sp ON sp.purchase_id=p.id
      GROUP BY p.id ORDER BY p.created_at DESC LIMIT 50`,
@@ -244,16 +250,16 @@ export async function getBusinessReport(db: SQLiteDatabase) {
   );
   const inventory = await db.getFirstAsync<{ products: number; low_stock: number; stock_value_cents: number }>(
     `SELECT COUNT(*) AS products, SUM(CASE WHEN stock_quantity <= minimum_stock THEN 1 ELSE 0 END) AS low_stock,
-      CAST(ROUND(COALESCE(SUM(stock_quantity * cost_cents), 0)) AS INTEGER) AS stock_value_cents FROM products WHERE is_active = 1`,
+      CAST(ROUND(COALESCE(SUM(stock_quantity * cost_cents), 0)) AS INTEGER) AS stock_value_cents FROM products WHERE is_active = 1 AND tracks_stock=1 AND is_quick=0`,
   );
   const purchases = await db.getFirstAsync<{ total_cents: number; count: number }>(
-    `SELECT COALESCE(SUM(total_cents), 0) AS total_cents, COUNT(*) AS count FROM purchases WHERE date(created_at, 'localtime') = date('now', 'localtime')`,
+    `SELECT COALESCE(SUM(total_cents), 0) AS total_cents, COUNT(*) AS count FROM purchases WHERE cancelled_at IS NULL AND date(created_at, 'localtime') = date('now', 'localtime')`,
   );
   const receivables = await db.getFirstAsync<{ balance_cents: number }>(
     `SELECT COALESCE((SELECT SUM(credit_cents) FROM sales WHERE status = 'completed'), 0) - COALESCE((SELECT SUM(r.credit_refund_cents) FROM sale_returns r JOIN sales s ON s.id=r.sale_id WHERE s.status='completed'), 0) - COALESCE((SELECT SUM(amount_cents) FROM credit_payments), 0) AS balance_cents`,
   );
   const payables = await db.getFirstAsync<{ balance_cents: number }>(
-    'SELECT COALESCE((SELECT SUM(total_cents) FROM purchases WHERE is_legacy=0 AND supplier_id IS NOT NULL),0)-COALESCE((SELECT SUM(amount_cents) FROM supplier_payments),0) AS balance_cents',
+    'SELECT COALESCE((SELECT SUM(total_cents) FROM purchases WHERE is_legacy=0 AND supplier_id IS NOT NULL AND cancelled_at IS NULL),0)-COALESCE((SELECT SUM(amount_cents) FROM supplier_payments),0) AS balance_cents',
   );
   return { salesCents: today?.sales_cents ?? 0, tickets: today?.tickets ?? 0, costCents: today?.cost_cents ?? 0, creditCents: today?.credit_cents ?? 0, products: inventory?.products ?? 0, lowStock: inventory?.low_stock ?? 0, stockValueCents: inventory?.stock_value_cents ?? 0, purchasesCents: purchases?.total_cents ?? 0, purchaseCount: purchases?.count ?? 0, receivablesCents: receivables?.balance_cents ?? 0, payablesCents: payables?.balance_cents ?? 0 };
 }
@@ -291,11 +297,11 @@ export async function getBusinessReportForPeriod(db: SQLiteDatabase, from: strin
   );
   const purchaseSummary = await db.getFirstAsync<{ total_cents: number; count: number }>(
     `SELECT COALESCE(SUM(total_cents),0) AS total_cents, COUNT(*) AS count FROM purchases
-     WHERE date(created_at,'localtime') BETWEEN ? AND ?`, ...args,
+     WHERE cancelled_at IS NULL AND date(created_at,'localtime') BETWEEN ? AND ?`, ...args,
   );
   const inventory = await db.getFirstAsync<{ products: number; low_stock: number; stock_value_cents: number }>(
     `SELECT COUNT(*) AS products, COALESCE(SUM(CASE WHEN minimum_stock>0 AND stock_quantity<=minimum_stock THEN 1 ELSE 0 END),0) AS low_stock,
-       CAST(ROUND(COALESCE(SUM(stock_quantity * cost_cents),0)) AS INTEGER) AS stock_value_cents FROM products WHERE is_active=1`,
+       CAST(ROUND(COALESCE(SUM(stock_quantity * cost_cents),0)) AS INTEGER) AS stock_value_cents FROM products WHERE is_active=1 AND tracks_stock=1 AND is_quick=0`,
   );
   const receivables = await db.getFirstAsync<{ balance_cents: number }>(
     `SELECT COALESCE((SELECT SUM(credit_cents) FROM sales WHERE status='completed'),0) -
@@ -303,7 +309,7 @@ export async function getBusinessReportForPeriod(db: SQLiteDatabase, from: strin
        COALESCE((SELECT SUM(amount_cents) FROM credit_payments),0) AS balance_cents`,
   );
   const payables = await db.getFirstAsync<{ balance_cents: number }>(
-    'SELECT COALESCE((SELECT SUM(total_cents) FROM purchases WHERE is_legacy=0 AND supplier_id IS NOT NULL),0)-COALESCE((SELECT SUM(amount_cents) FROM supplier_payments),0) AS balance_cents',
+    'SELECT COALESCE((SELECT SUM(total_cents) FROM purchases WHERE is_legacy=0 AND supplier_id IS NOT NULL AND cancelled_at IS NULL),0)-COALESCE((SELECT SUM(amount_cents) FROM supplier_payments),0) AS balance_cents',
   );
   const rawDays = await Promise.all([
     db.getAllAsync<{ date: string; sales: number; tickets: number; credit: number }>(
@@ -325,7 +331,7 @@ export async function getBusinessReportForPeriod(db: SQLiteDatabase, from: strin
     ),
     db.getAllAsync<{ date: string; purchases: number; count: number }>(
       `SELECT date(created_at,'localtime') AS date, SUM(total_cents) AS purchases, COUNT(*) AS count FROM purchases
-       WHERE date(created_at,'localtime') BETWEEN ? AND ? GROUP BY date ORDER BY date`, ...args,
+       WHERE cancelled_at IS NULL AND date(created_at,'localtime') BETWEEN ? AND ? GROUP BY date ORDER BY date`, ...args,
     ),
   ]);
   const days = new Map<string, ReportDay>();
@@ -348,4 +354,25 @@ export async function getBusinessReportForPeriod(db: SQLiteDatabase, from: strin
     purchasesCents: purchaseSummary?.total_cents ?? 0, purchaseCount: purchaseSummary?.count ?? 0,
     receivablesCents: receivables?.balance_cents ?? 0, payablesCents: payables?.balance_cents ?? 0, days: daily,
   };
+}
+
+export async function updateSupplier(db: SQLiteDatabase, id: string, name: string, phone: string, email: string, actor?: AuditActor | null) {
+  validateSupplier(name, phone, email);
+  await db.withExclusiveTransactionAsync(async (txn) => {
+    const result = await txn.runAsync('UPDATE suppliers SET name=?,phone=?,email=? WHERE id=?', name.trim(), phone.trim(), email.trim(), id);
+    if (!result.changes) throw new Error('El proveedor ya no existe.');
+    await recordAuditEvent(txn, { actor, action: 'Proveedor actualizado', entityType: 'Proveedor', entityId: id, summary: name.trim() });
+  });
+}
+function validateSupplier(name: string, phone: string, email: string) {
+  if (name.trim().length < 2 || name.trim().length > 100) throw new Error('El proveedor debe tener entre 2 y 100 caracteres.');
+  if (phone.trim().length > 40) throw new Error('El teléfono no debe superar 40 caracteres.');
+  if (email.trim().length > 120 || (email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()))) throw new Error('Escribe un correo válido.');
+}
+export async function setCustomerActive(db: SQLiteDatabase, id: string, active: boolean, actor?: AuditActor | null) {
+  await db.withExclusiveTransactionAsync(async (txn) => {
+    const result = await txn.runAsync('UPDATE customers SET is_active=? WHERE id=?', active ? 1 : 0, id);
+    if (!result.changes) throw new Error('El cliente ya no existe.');
+    await recordAuditEvent(txn, { actor, action: active ? 'Cliente reactivado' : 'Cliente desactivado', entityType: 'Cliente', entityId: id, summary: 'El historial y saldo se conservan' });
+  });
 }

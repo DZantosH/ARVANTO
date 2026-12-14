@@ -2,6 +2,7 @@ import { parseCurrencyToCents } from './money';
 import type { ProductInput } from '@/src/database/productsRepository';
 
 export type ProductFormValues = {
+  category?: string;brand?:string;location?:string;
   name: string;
   sku: string;
   barcode?: string;
@@ -60,6 +61,7 @@ export function validateProductForm(values: ProductFormValues, isNew: boolean): 
   return {
     ok: true,
     value: {
+      ...(values.category!==undefined?{category:values.category.trim(),brand:values.brand?.trim()??'',location:values.location?.trim()??''}:{}),
       sku: sku || null,
       barcode: barcode || null,
       name,

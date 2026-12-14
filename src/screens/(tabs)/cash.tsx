@@ -1,10 +1,14 @@
-import { useCallback, useState, useMemo } from 'react';
+import { useCallback, useRef, useState, useMemo } from 'react';
 import { ActivityIndicator, Alert, Modal, Switch, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useFocusEffect } from '@/src/navigation/navigation';
 import { useSQLiteContext } from '@/src/native/database';
 import { useAppTheme } from '@/src/ui/ThemeProvider';
 import { addCashMovement, closeCashSession, getCashOverview, openCashSession, type CashOverview } from '@/src/database/posRepository';
 import { formatCurrencyFromCents, parseCurrencyToCents } from '@/src/domain/money';
+import { CashHistory } from '@/components/CashHistory';
+import { getCashReceipt } from '@/src/database/operationsRepository';
+import { getBusinessSettings } from '@/src/database/settingsRepository';
+import { printCashReceipt } from '@/src/infrastructure/operationDocuments';
 import { useAuth } from '@/src/ui/AuthProvider';
 
 type ActionKind = 'open' | 'in' | 'out' | 'close';
@@ -17,6 +21,7 @@ export default function CashScreen() {
   const [action, setAction] = useState<ActionKind | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [revision,setRevision] = useState(0); const operationLock=useRef(false);
 
   const refresh = useCallback(async () => {
     try { setOverview(await getCashOverview(db)); setError(''); }
@@ -24,15 +29,17 @@ export default function CashScreen() {
   }, [db]);
   useFocusEffect(useCallback(() => { void refresh(); }, [refresh]));
 
-  const submit = async (amountText: string, reason: string, endBusinessDay = false) => {
+  const submit = async (amountText: string, reason: string, endBusinessDay = false, expenseCategory = '') => {
+    if(operationLock.current)return;operationLock.current=true;
     setBusy(true);
     try {
       const amount = parseCurrencyToCents(amountText.trim() || '0');
       if (action === 'open') await openCashSession(db, amount, user?.name);
-      else if (action === 'in' || action === 'out') await addCashMovement(db, action, amount, reason, user?.name);
+      else if (action === 'in' || action === 'out') await addCashMovement(db, action, amount, reason, user?.name,expenseCategory);
       else if (action === 'close') {
         const result = await closeCashSession(db, amount, user?.name, endBusinessDay);
-        setAction(null);
+        setAction(null); setRevision(value=>value+1);
+        if(overview?.session) { try { await printCashReceipt(await getCashReceipt(db,overview.session.id),await getBusinessSettings(db)); } catch { Alert.alert('Corte guardado','No se pudo imprimir. Puedes reimprimirlo desde el historial de cortes.'); } }
         if (endBusinessDay) await logout('business_closed');
         else await refresh();
         Alert.alert(endBusinessDay ? 'Negocio cerrado' : 'Turno cerrado', `Efectivo esperado: ${formatCurrencyFromCents(result.expectedCashCents)}\nDiferencia: ${formatCurrencyFromCents(result.differenceCents)}${result.differenceCents < 0 ? ' (faltante)' : result.differenceCents > 0 ? ' (sobrante)' : ''}`);
@@ -40,11 +47,11 @@ export default function CashScreen() {
       }
       setAction(null); await refresh();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'No se pudo completar la operación.');
-    } finally { setBusy(false); }
+      Alert.alert('No se pudo completar',caught instanceof Error ? caught.message : 'Revisa los datos de la operación.');
+    } finally { operationLock.current=false;setBusy(false); }
   };
 
-  if (!overview) return <View style={styles.loading}><ActivityIndicator color={theme.colors.primary} /></View>;
+  if (!overview) return <View style={styles.loading}>{error?<Pressable onPress={()=>void refresh()}><Text style={styles.error}>{error} Toca para reintentar.</Text></Pressable>:<ActivityIndicator color={theme.colors.primary} />}</View>;
   const session = overview.session;
   return (
     <ScrollView style={styles.page} contentContainerStyle={styles.content}>
@@ -59,7 +66,8 @@ export default function CashScreen() {
         {overview.movements.length ? overview.movements.map((movement) => <View key={movement.id} style={styles.movement}><View style={styles.movementCopy}><Text style={styles.movementReason}>{movement.reason}</Text><Text style={styles.movementDate}>{new Date(movement.created_at).toLocaleString('es-MX')}</Text></View><Text style={[styles.movementAmount, movement.kind === 'out' && styles.outAmount]}>{movement.kind === 'in' ? '+' : '−'}{formatCurrencyFromCents(movement.amount_cents)}</Text></View>) : <Text style={styles.empty}>Aún no hay entradas ni retiros en este turno.</Text>}
         <Pressable onPress={() => setAction('close')} style={styles.closeButton}><Text style={styles.closeText}>Hacer corte y cerrar caja</Text></Pressable>
       </> : <View style={styles.emptyCard}><View style={styles.emptyIcon}><Text style={styles.emptyIconText}>◷</Text></View><Text style={styles.emptyTitle}>No hay un turno abierto</Text><Text style={styles.emptyDescription}>Registra el fondo inicial para empezar a vender. Al cerrar, capturarás el efectivo contado y la diferencia quedará guardada.</Text><Pressable onPress={() => setAction('open')} style={styles.primaryButton}><Text style={styles.primaryText}>Abrir caja</Text></Pressable></View>}
-      {action ? <CashActionModal kind={action} busy={busy} onClose={() => setAction(null)} onSubmit={submit} expectedCash={overview.expectedCashCents} /> : null}
+      <CashHistory revision={revision} />
+      {action ? <CashActionModal kind={action} busy={busy} onClose={() => {if(!busy)setAction(null);}} onSubmit={submit} expectedCash={overview.expectedCashCents} /> : null}
     </ScrollView>
   );
 }
@@ -69,10 +77,10 @@ function ActionButton({ title, subtitle, danger, onPress }: { title: string; sub
   return <Pressable onPress={onPress} style={[styles.actionButton, danger && styles.actionDanger]}><Text style={[styles.actionTitle, danger && styles.outAmount]}>{title}</Text><Text style={styles.actionSubtitle}>{subtitle}</Text></Pressable>;
 }
 
-function CashActionModal({ kind, busy, expectedCash, onClose, onSubmit }: { kind: ActionKind | null; busy: boolean; expectedCash: number; onClose: () => void; onSubmit: (amount: string, reason: string, endBusinessDay: boolean) => Promise<void> }) {
+function CashActionModal({ kind, busy, expectedCash, onClose, onSubmit }: { kind: ActionKind | null; busy: boolean; expectedCash: number; onClose: () => void; onSubmit: (amount: string, reason: string, endBusinessDay: boolean, expenseCategory: string) => Promise<void> }) {
   const { styles } = useThemeStyles();
   const [amount, setAmount] = useState('');
-  const [reason, setReason] = useState('');
+  const [reason, setReason] = useState('');const [expenseCategory,setExpenseCategory]=useState('');
   const [endBusinessDay, setEndBusinessDay] = useState(true);
   const [error, setError] = useState('');
   const labels: Record<ActionKind, string> = { open: 'Abrir caja', in: 'Entrada de efectivo', out: 'Retiro de efectivo', close: 'Cerrar turno' };
@@ -84,19 +92,20 @@ function CashActionModal({ kind, busy, expectedCash, onClose, onSubmit }: { kind
         if (reason.trim().length < 3) { setError('Escribe un motivo de al menos 3 caracteres.'); return; }
       }
       if (kind === 'out' && cents > expectedCash) { setError('El retiro supera el efectivo esperado en caja.'); return; }
-      setError(''); await onSubmit(amount, reason, kind === 'close' && endBusinessDay);
+      setError(''); await onSubmit(amount, reason, kind === 'close' && endBusinessDay,expenseCategory);
       setAmount(''); setReason('');
     } catch { setError('Escribe un importe válido con hasta dos decimales.'); }
   };
   return <Modal visible={Boolean(kind)} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
-    {kind ? <View style={styles.modalPage}><Text style={styles.eyebrow}>CONTROL DE CAJA</Text><Text style={styles.modalTitle}>{labels[kind]}</Text>
+    {kind ? <ScrollView contentContainerStyle={[styles.modalPage,{flex:0,flexGrow:1}]} keyboardShouldPersistTaps="handled"><Text style={styles.eyebrow}>CONTROL DE CAJA</Text><Text style={styles.modalTitle}>{labels[kind]}</Text>
       {kind === 'close' ? <Text style={styles.expected}>Efectivo esperado: {formatCurrencyFromCents(expectedCash)}</Text> : null}
       {kind === 'close' ? <View style={styles.actionRow}><View style={{ flex: 1 }}><Text style={styles.fieldLabel}>Finalizar jornada y cerrar sesión</Text><Text style={styles.empty}>Desactiva esta opción si solo estás cambiando de turno.</Text></View><Switch accessibilityLabel="Finalizar jornada y cerrar sesión" value={endBusinessDay} onValueChange={setEndBusinessDay} disabled={busy} /></View> : null}
       <Text style={styles.fieldLabel}>{kind === 'close' ? 'Efectivo contado' : kind === 'open' ? 'Fondo inicial' : 'Importe'}</Text><TextInput autoFocus value={amount} onChangeText={setAmount} keyboardType="decimal-pad" placeholder="0.00" style={styles.input} />
       {kind === 'in' || kind === 'out' ? <><Text style={styles.fieldLabel}>Motivo</Text><TextInput value={reason} onChangeText={setReason} maxLength={160} placeholder={kind === 'in' ? 'Ej. Cambio inicial adicional' : 'Ej. Pago a proveedor'} style={styles.input} /></> : null}
+      {kind==='out'?<><Text style={styles.fieldLabel}>Categoría de gasto (opcional; vacío = retiro)</Text><TextInput accessibilityLabel="Categoría de gasto" value={expenseCategory} onChangeText={setExpenseCategory} maxLength={60} placeholder="Renta, servicios, transporte…" style={styles.input}/><Text style={styles.empty}>Incluye folio del comprobante en el motivo cuando corresponda.</Text></>:null}
       {error ? <Text style={styles.error}>{error}</Text> : null}
       <View style={styles.modalActions}><Pressable onPress={onClose} style={styles.cancelButton}><Text style={styles.cancelText}>Cancelar</Text></Pressable><Pressable disabled={busy} onPress={() => void submit()} style={styles.primaryButton}><Text style={styles.primaryText}>{busy ? 'Guardando…' : kind === 'close' && endBusinessDay ? 'Cerrar negocio' : labels[kind]}</Text></Pressable></View>
-    </View> : null}
+    </ScrollView> : null}
   </Modal>;
 }
 

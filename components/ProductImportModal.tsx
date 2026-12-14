@@ -7,7 +7,7 @@ import { extractText, getPageCount, isAvailable as isPdfExtractorAvailable } fro
 import { useSQLiteContext } from '@/src/native/database';
 import { useAppTheme } from '@/src/ui/ThemeProvider';
 import { useAuth } from '@/src/ui/AuthProvider';
-import { importProducts, type ProductInput } from '@/src/database/productsRepository';
+import { importProducts, previewProductImport, type ImportPreview, type ProductInput } from '@/src/database/productsRepository';
 import { parseProductMatrix, parseProductText, type ProductImportDraft } from '@/src/domain/productImport';
 import { validateProductForm, type ProductFormValues } from '@/src/domain/productValidation';
 
@@ -21,6 +21,7 @@ export function ProductImportModal({ visible, onClose, onImported }: Props) {
   const { user } = useAuth();
   const db = useSQLiteContext();
   const [rows, setRows] = useState<Row[]>([]);
+  const [mode,setMode]=useState<'new'|'update'>('new');const [preview,setPreview]=useState<ImportPreview[]|null>(null);
   const [fileName, setFileName] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -31,11 +32,11 @@ export function ProductImportModal({ visible, onClose, onImported }: Props) {
     return rows.map((row) => {
       const result = validateProductForm(row.values, true);
       const sku = row.values.sku.trim().toLocaleUpperCase('en-US');
-      const repeated = Boolean(sku && ((row.enabled && seen.has(sku)) || existingSkus.has(sku)));
+      const repeated = Boolean(sku && ((row.enabled && seen.has(sku)) || (mode==='new'&&existingSkus.has(sku))));
       if (sku && row.enabled) seen.add(sku);
       return { row, result, repeated };
     });
-  }, [rows, existingSkus]);
+  }, [rows, existingSkus,mode]);
   const eligibleCount = inspected.filter(({ row, result, repeated }) => row.enabled && result.ok && !repeated).length;
 
   const pickFile = async () => {
@@ -86,7 +87,7 @@ export function ProductImportModal({ visible, onClose, onImported }: Props) {
       setError(message.includes('Native module') || message.includes('development build')
         ? 'No se pudo iniciar el reconocimiento de texto.'
         : message || 'No se pudo leer el archivo. Revisa el formato e intenta de nuevo.');
-      setRows([]);
+      setRows([]);setPreview(null);
       setExistingSkus(new Set());
       setFileName('');
     } finally {
@@ -95,15 +96,13 @@ export function ProductImportModal({ visible, onClose, onImported }: Props) {
   };
 
   const update = (index: number, field: keyof ProductFormValues, value: string) => {
-    setRows((previous) => previous.map((row, rowIndex) => rowIndex === index ? { ...row, values: { ...row.values, [field]: value } } : row));
+    setPreview(null);setRows((previous) => previous.map((row, rowIndex) => rowIndex === index ? { ...row, providedFields: [...new Set([...(row.providedFields??[]),field])], values: { ...row.values, [field]: value } } : row));
   };
 
-  const commitImport = () => {
-    if (!eligibleCount || busy) return;
-    Alert.alert('Importar productos', `Se agregarán ${eligibleCount} productos nuevos al catálogo. Esta acción no modificará productos existentes.`, [
-      { text: 'Revisar', style: 'cancel' },
-      { text: 'Importar', onPress: () => void saveImport() },
-    ]);
+  const commitImport = async () => {
+    if (!eligibleCount || busy) return;setBusy(true);setError('');
+    try { const selected=inspected.filter(({row,result,repeated})=>row.enabled&&result.ok&&!repeated);const inputs=selected.map(({row,result})=>{if(!result.ok)throw new Error('Revisa las filas.');return {...result.value,updateCost:row.providedFields?row.providedFields.includes('cost')&&Boolean(row.values.cost.trim()):Boolean(row.values.cost.trim())};});setPreview(await previewProductImport(db,inputs,mode)); }
+    catch(cause){setError(cause instanceof Error?cause.message:'No se pudo preparar la importación.');}finally{setBusy(false);}
   };
 
   const saveImport = async () => {
@@ -112,10 +111,10 @@ export function ProductImportModal({ visible, onClose, onImported }: Props) {
     setBusy(true);
     setError('');
     try {
-      const inputs: ProductInput[] = selected.map(({ result }) => result.ok ? result.value : (() => { throw new Error('invalid_product'); })());
-      await importProducts(db, inputs, user?.name, user?.id);
+      const inputs: ProductInput[] = selected.map(({ row,result }) => result.ok ? {...result.value,updateCost:row.providedFields?row.providedFields.includes('cost')&&Boolean(row.values.cost.trim()):Boolean(row.values.cost.trim())} : (() => { throw new Error('invalid_product'); })());
+      await importProducts(db, inputs, user?.name, user?.id,mode,preview??undefined);
       await onImported(inputs.length);
-      setRows([]);
+      setRows([]);setPreview(null);
       setExistingSkus(new Set());
       setFileName('');
       onClose();
@@ -124,7 +123,7 @@ export function ProductImportModal({ visible, onClose, onImported }: Props) {
       const message = cause instanceof Error ? cause.message : '';
       setError(message.includes('duplicate') || message.includes('products.sku')
         ? 'Hay claves repetidas o ya existentes. Corrige esas filas y vuelve a importar.'
-        : 'No se pudo guardar el catálogo. No se importó ningún producto; revisa el archivo e intenta de nuevo.');
+        : message || 'No se pudo guardar el catálogo. No se aplicó ningún cambio.');
     } finally {
       setBusy(false);
     }
@@ -150,6 +149,8 @@ export function ProductImportModal({ visible, onClose, onImported }: Props) {
           <Pressable accessibilityRole="button" accessibilityLabel="Cerrar" onPress={close} style={styles.closeButton}><Text style={styles.closeText}>×</Text></Pressable>
         </View>
         <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+          <View style={{flexDirection:'row',gap:8}}><Pressable disabled={busy} onPress={()=>{setMode('new');setPreview(null);}} style={styles.pickButton}><Text style={styles.pickTitle}>{mode==='new'?'✓ ':''}Productos nuevos</Text></Pressable><Pressable disabled={busy} onPress={()=>{setMode('update');setPreview(null);}} style={styles.pickButton}><Text style={styles.pickTitle}>{mode==='update'?'✓ ':''}Actualizar existentes</Text></Pressable></View>
+          <Text style={styles.description}>{mode==='update'?'Actualiza solo costo y precio por SKU o código. No cambia existencias, nombres ni presentaciones. Si no hay columna de costo, conserva el costo actual.':'Agrega productos nuevos.'}</Text>
           <Text style={styles.description}>Carga Excel, PDF o una foto del catálogo (PNG/JPG). Revisa y corrige cada fila; el archivo se procesa en este dispositivo. El reconocimiento de texto funciona localmente.</Text>
           <Pressable accessibilityRole="button" disabled={busy} onPress={() => void pickFile()} style={styles.pickButton}>
             <Text style={styles.pickTitle}>{busy ? 'Leyendo archivo…' : fileName ? 'Elegir otro archivo' : 'Seleccionar archivo'}</Text>
@@ -182,6 +183,7 @@ export function ProductImportModal({ visible, onClose, onImported }: Props) {
             })}
           </> : null}
         </ScrollView>
+        {preview?<Modal visible animationType="slide" onRequestClose={()=>{if(!busy)setPreview(null);}}><ScrollView style={styles.screen} contentContainerStyle={styles.content}><Text style={styles.title}>Confirmar {mode==='update'?'actualización':'alta'}</Text>{preview.map((row,index)=><View key={index} style={styles.rowCard}><Text style={styles.pickTitle}>{row.name}</Text><Text style={styles.description}>Costo: ${(row.oldCost/100).toFixed(2)} → ${(row.nextCost/100).toFixed(2)} · Precio: ${(row.oldPrice/100).toFixed(2)} → ${(row.nextPrice/100).toFixed(2)}</Text></View>)}{error?<Text style={styles.error}>{error}</Text>:null}<Pressable disabled={busy} onPress={()=>void saveImport()} style={styles.pickButton}><Text style={styles.pickTitle}>{busy?'Guardando…':`Aplicar ${preview.length} filas`}</Text></Pressable><Pressable disabled={busy} onPress={()=>setPreview(null)} style={styles.pickButton}><Text style={styles.pickTitle}>Volver a revisar</Text></Pressable></ScrollView></Modal>:null}
         <View style={styles.footer}>
           <Pressable accessibilityRole="button" disabled={busy} onPress={close} style={styles.cancelButton}><Text style={styles.cancelText}>Cancelar</Text></Pressable>
           <Pressable accessibilityRole="button" disabled={busy || eligibleCount === 0} onPress={commitImport} style={[styles.saveButton, (busy || eligibleCount === 0) && styles.disabled]}><Text style={styles.saveText}>{busy ? 'Guardando…' : `Importar ${eligibleCount}`}</Text></Pressable>

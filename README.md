@@ -33,7 +33,7 @@ Una sesión autenticada se guarda cifrada con Android Keystore y se recupera al 
 
 - `App.tsx`: navegación con React Navigation y pantallas disponibles según el perfil.
 - `src/screens/`: productos, ventas, caja, respaldos, inventario, clientes, compras, reportes y usuarios.
-- `src/database/`: repositorios y diez migraciones SQLite.
+- `src/database/`: repositorios y doce migraciones SQLite.
 - `src/native/`: acceso TypeScript a los servicios Android.
 - `android/`: proyecto nativo mantenido directamente, sin generación de Expo.
 

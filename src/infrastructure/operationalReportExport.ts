@@ -1,0 +1,16 @@
+import * as XLSX from 'xlsx';
+import { File,Paths,shareAsync,printToFileAsync } from '@/src/native/platform';
+import type { OperationalReport } from '@/src/database/operationsRepository';
+import type { BusinessSettings } from '@/src/database/settingsRepository';
+export async function shareOperationalReport(data:OperationalReport,business:BusinessSettings,kind:'pdf'|'excel'){
+ const products=data.products.map(p=>({Producto:p.name,Categoría:p.category,'Cantidad neta':p.quantity,Unidad:p.unit_name,'Ingreso sin impuesto (MXN)':p.revenue/100,'Costo (MXN)':p.cost/100,'Utilidad bruta (MXN)':(p.revenue-p.cost)/100}));
+ const categories=[...new Set(data.products.map(p=>p.category))].map(category=>{const rows=data.products.filter(p=>p.category===category);return{Categoría:category||'Sin categoría','Ingreso (MXN)':rows.reduce((n,p)=>n+p.revenue,0)/100,'Utilidad bruta (MXN)':rows.reduce((n,p)=>n+p.revenue-p.cost,0)/100};});
+ const dormant=data.dormant.map(p=>({Producto:p.name,Existencia:p.stock_quantity,Unidad:p.unit_name}));
+ const payments=data.payments.map(p=>({Método:p.method==='cash'?'Efectivo':p.method==='card'?'Tarjeta':'Transferencia','Ventas (MXN)':p.sales/100,'Abonos crédito (MXN)':p.credit/100,'Anticipos (MXN)':p.deposits/100,'Reembolsos (MXN)':p.refunds/100,'Cobro neto (MXN)':(p.sales+p.credit+p.deposits-p.refunds)/100}));
+ const expenses=data.expenses.map(p=>({Categoría:p.category,'Gasto efectivo (MXN)':p.amount/100}));
+ const tables=[{title:'Productos',rows:products},{title:'Categorías',rows:categories},{title:'Sin movimiento',rows:dormant},{title:'Cobros globales',rows:payments},{title:'Gastos',rows:expenses}];
+ if(kind==='excel'){const book=XLSX.utils.book_new();for(const t of tables)XLSX.utils.book_append_sheet(book,XLSX.utils.json_to_sheet(t.rows),t.title);const bytes=XLSX.write(book,{bookType:'xlsx',type:'array'}) as ArrayBuffer;const file=new File(Paths.cache,`Arvanto-operativo-${Date.now()}.xlsx`);await file.write(new Uint8Array(bytes));await shareAsync(file.uri,{mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',dialogTitle:'Compartir reporte operativo'});return;}
+ const esc=(v:unknown)=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]??c);
+ const html=`<!doctype html><html lang="es"><head><meta charset="utf-8"><style>@page{size:A4 landscape;margin:12mm}body{font:11px sans-serif}table{width:100%;border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px}thead{display:table-header-group}tr{page-break-inside:avoid}</style></head><body><h1>${esc(business.business_name)} · Reporte operativo</h1><p>${esc(data.from)} a ${esc(data.to)} · Categoría: ${esc(data.category||'Todas')} · Marca: ${esc(data.brand||'Todas')}</p><p>Utilidad bruta sin impuestos ni gastos. Cantidades en unidades base; clasificación del catálogo actual. Cobros y gastos incluyen todo el negocio.</p>${tables.map(t=>{const keys=Object.keys(t.rows[0]??{});return `<h2>${t.title}</h2><table><thead><tr>${keys.map(k=>`<th>${esc(k)}</th>`).join('')}</tr></thead><tbody>${t.rows.map(row=>`<tr>${Object.values(row).map(v=>`<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;}).join('')}</body></html>`;
+ const file=await printToFileAsync({html});await shareAsync(file.uri,{mimeType:'application/pdf',dialogTitle:'Compartir reporte operativo'});
+}

@@ -2,10 +2,12 @@ import type { ProductFormValues } from './productValidation';
 
 export type ProductImportDraft = {
   sourceRow: number;
+  providedFields?: (keyof ProductFormValues)[];
   values: ProductFormValues;
 };
 
 const aliases: Record<keyof ProductFormValues, string[]> = {
+  category:['categoria','categoría','departamento'],brand:['marca','brand'],location:['ubicacion','ubicación','pasillo','anaquel'],
   name: ['nombre', 'nombre producto', 'producto', 'product name', 'descripcion producto', 'articulo', 'descripción del producto'],
   sku: ['sku', 'clave', 'codigo', 'código', 'codigo producto', 'clave producto', 'code'],
   barcode: ['codigo barras', 'código barras', 'barcode', 'ean', 'upc', 'gtin'],
@@ -40,7 +42,7 @@ export function parseProductMatrix(matrix: unknown[][]): ProductImportDraft[] {
       if (columns[key] >= 0) values[key] = row[columns[key]] ?? '';
     }
     if (!values.name.trim()) return [];
-    return [{ sourceRow: headerIndex + index + 2, values }];
+    return [{ sourceRow: headerIndex + index + 2, values, providedFields: (Object.keys(columns) as (keyof ProductFormValues)[]).filter(key=>columns[key]>=0) }];
   });
 }
 
@@ -58,7 +60,7 @@ export function parseProductText(text: string): ProductImportDraft[] {
     const values = blank();
     values.name = match[1].trim();
     values.price = match[2].replace(/,/g, '');
-    drafts.push({ sourceRow: index + 1, values });
+    drafts.push({ sourceRow: index + 1, values, providedFields: ['name','price'] });
   });
   if (!drafts.length) throw new Error('No pudimos reconocer productos. El archivo debe incluir filas con nombre y precio, además de encabezados cuando sea posible.');
   return drafts;

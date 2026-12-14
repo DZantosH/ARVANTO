@@ -514,4 +514,75 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
     });
   }
 
+  if ((current?.version ?? 0) < 11) {
+    await db.withExclusiveTransactionAsync(async (txn) => {
+      await txn.execAsync(`
+        ALTER TABLE business_settings ADD COLUMN tax_id TEXT NOT NULL DEFAULT '';
+        ALTER TABLE business_settings ADD COLUMN phone TEXT NOT NULL DEFAULT '';
+        ALTER TABLE business_settings ADD COLUMN address TEXT NOT NULL DEFAULT '';
+        ALTER TABLE business_settings ADD COLUMN receipt_footer TEXT NOT NULL DEFAULT 'Gracias por su compra';
+        INSERT INTO audit_logs (id,actor_name,action,entity_type,summary)
+          SELECT lower(hex(randomblob(16))), 'Sistema', 'Importes de partidas corregidos', 'Venta',
+            COUNT(*) || ' partidas ajustadas al precio y cantidad originales; los pagos no cambian'
+          FROM sale_items WHERE line_total_cents != CAST(ROUND(unit_price_cents * quantity) AS INTEGER)
+          HAVING COUNT(*) > 0;
+        UPDATE sale_items SET line_total_cents=CAST(ROUND(unit_price_cents * quantity) AS INTEGER)
+          WHERE line_total_cents != CAST(ROUND(unit_price_cents * quantity) AS INTEGER);
+      `);
+      await txn.runAsync('INSERT INTO schema_migrations(version) VALUES(?)', 11);
+    });
+  }
+
+  if ((current?.version ?? 0) < 12) {
+    await db.withExclusiveTransactionAsync(async (txn) => {
+      await txn.execAsync(`
+        ALTER TABLE products ADD COLUMN tracks_stock INTEGER NOT NULL DEFAULT 1 CHECK(tracks_stock IN (0,1));
+        ALTER TABLE products ADD COLUMN is_quick INTEGER NOT NULL DEFAULT 0 CHECK(is_quick IN (0,1));
+        ALTER TABLE products ADD COLUMN category TEXT NOT NULL DEFAULT '';
+        ALTER TABLE products ADD COLUMN brand TEXT NOT NULL DEFAULT '';
+        ALTER TABLE products ADD COLUMN location TEXT NOT NULL DEFAULT '';
+        ALTER TABLE products ADD COLUMN supplier_id TEXT REFERENCES suppliers(id);
+        CREATE INDEX products_category_brand_idx ON products(category,brand);
+        CREATE TABLE product_units (
+          id TEXT PRIMARY KEY, product_id TEXT NOT NULL REFERENCES products(id), name TEXT NOT NULL,
+          factor REAL NOT NULL CHECK(factor>0), price_cents INTEGER NOT NULL CHECK(price_cents>=0),
+          UNIQUE(product_id,name)
+        );
+        CREATE TABLE cash_receipts (session_id TEXT PRIMARY KEY REFERENCES cash_sessions(id), payload TEXT NOT NULL);
+        ALTER TABLE credit_payments ADD COLUMN balance_before_cents INTEGER;
+        ALTER TABLE credit_payments ADD COLUMN balance_after_cents INTEGER;
+        CREATE TABLE document_payments (
+          id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES sales_documents(id),
+          session_id TEXT NOT NULL REFERENCES cash_sessions(id), method TEXT NOT NULL CHECK(method IN ('cash','card','transfer')),
+          amount_cents INTEGER NOT NULL CHECK(amount_cents>0), note TEXT NOT NULL DEFAULT '',
+          created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        );
+        CREATE INDEX document_payments_document_idx ON document_payments(document_id);
+        CREATE TABLE document_refunds (
+          id TEXT PRIMARY KEY, document_id TEXT NOT NULL UNIQUE REFERENCES sales_documents(id),
+          session_id TEXT NOT NULL REFERENCES cash_sessions(id), cash_cents INTEGER NOT NULL DEFAULT 0,
+          card_cents INTEGER NOT NULL DEFAULT 0, transfer_cents INTEGER NOT NULL DEFAULT 0,
+          created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        );
+        ALTER TABLE sales ADD COLUMN deposit_cents INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE sales ADD COLUMN document_id TEXT REFERENCES sales_documents(id);
+        ALTER TABLE sale_items ADD COLUMN price_reason TEXT NOT NULL DEFAULT '';
+        ALTER TABLE sales_document_items ADD COLUMN price_reason TEXT NOT NULL DEFAULT '';
+        ALTER TABLE purchases ADD COLUMN cancelled_at TEXT;
+        ALTER TABLE purchases ADD COLUMN cancelled_by TEXT;
+        ALTER TABLE purchases ADD COLUMN cancel_reason TEXT NOT NULL DEFAULT '';
+        ALTER TABLE cash_movements ADD COLUMN expense_category TEXT NOT NULL DEFAULT '';
+        CREATE TRIGGER audit_document_payments AFTER INSERT ON document_payments BEGIN
+          INSERT INTO audit_logs(id,actor_name,action,entity_type,entity_id,summary)
+          VALUES(lower(hex(randomblob(16))),NEW.created_by,'Abono a apartado','Documento de venta',NEW.document_id,NEW.amount_cents || ' centavos · ' || NEW.method);
+        END;
+        CREATE TRIGGER audit_document_refunds AFTER INSERT ON document_refunds BEGIN
+          INSERT INTO audit_logs(id,actor_name,action,entity_type,entity_id,summary)
+          VALUES(lower(hex(randomblob(16))),NEW.created_by,'Anticipos reembolsados','Documento de venta',NEW.document_id,(NEW.cash_cents+NEW.card_cents+NEW.transfer_cents) || ' centavos');
+        END;
+      `);
+      await txn.runAsync('INSERT INTO schema_migrations(version) VALUES(?)',12);
+    });
+  }
+
 }

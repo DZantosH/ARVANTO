@@ -1,3 +1,4 @@
+import { saveProductExtras, type ProductUnit } from './operationsRepository';
 import * as Crypto from '@/src/native/platform';
 import type { SQLiteDatabase } from '@/src/native/database';
 import { recordAuditEvent } from './auditRepository';
@@ -8,6 +9,7 @@ export type Product = {
   barcode: string | null;
   name: string;
   description: string;
+  category: string; brand: string; location: string; supplier_id: string | null;
   cost_cents: number;
   price_cents: number;
   stock_quantity: number;
@@ -22,6 +24,7 @@ export type Product = {
 };
 
 export type ProductInput = {
+  category?: string; brand?: string; location?: string; supplierId?: string | null; extraUnits?: ProductUnit[];
   sku: string | null;
   barcode: string | null;
   name: string;
@@ -34,6 +37,7 @@ export type ProductInput = {
   saleUnitFactor: number;
   saleUnitPriceCents: number | null;
   openingStock?: number;
+  updateCost?: boolean;
 };
 
 export type ProductStatusFilter = 'active' | 'inactive' | 'all';
@@ -50,8 +54,9 @@ export async function searchProducts(
   search: string,
   status: ProductStatusFilter,
   offset = 0,
+  category = '', brand = '',
 ): Promise<ProductPage> {
-  const conditions: string[] = [];
+  const conditions: string[] = ['is_quick=0'];
   const parameters: (string | number)[] = [];
 
   if (status !== 'all') {
@@ -66,13 +71,15 @@ export async function searchProducts(
     parameters.push(escaped, escaped, escaped, escaped);
   }
 
+  if (category) { conditions.push('category=?'); parameters.push(category); }
+  if (brand) { conditions.push('brand=?'); parameters.push(brand); }
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   const count = await db.getFirstAsync<{ total: number }>(
     `SELECT COUNT(*) AS total FROM products ${where}`,
     ...parameters,
   );
   const items = await db.getAllAsync<Product>(
-    `SELECT id, sku, barcode, name, description, cost_cents, price_cents, stock_quantity, minimum_stock, unit_name, sale_unit_name, sale_unit_factor, sale_unit_price_cents, is_active, created_at, updated_at
+    `SELECT category,brand,location,supplier_id,id, sku, barcode, name, description, cost_cents, price_cents, stock_quantity, minimum_stock, unit_name, sale_unit_name, sale_unit_factor, sale_unit_price_cents, is_active, created_at, updated_at
      FROM products ${where}
      ORDER BY is_active DESC, name COLLATE NOCASE ASC
      LIMIT ? OFFSET ?`,
@@ -97,62 +104,50 @@ export async function createProduct(db: SQLiteDatabase, input: ProductInput, cre
       `INSERT INTO inventory_movements (id, product_id, kind, quantity_delta, reference_id, reason, created_by)
        VALUES (?, ?, 'adjustment', ?, ?, 'Existencia inicial', ?)`, Crypto.randomUUID(), id, openingStock, id, createdBy,
     );
+    await saveProductExtras(txn,id,input);
     await recordAuditEvent(txn, { actor: { id: actorId, name: createdBy }, action: 'Producto creado', entityType: 'Producto', entityId: id, summary: input.name.trim() });
   });
   return id;
 }
 
-export async function importProducts(db: SQLiteDatabase, inputs: ProductInput[], createdBy = 'Administrador', actorId?: string): Promise<void> {
-  if (!inputs.length) return;
-  await db.withExclusiveTransactionAsync(async (transaction) => {
-    const seenSkus = new Set<string>();
-    const seenBarcodes = new Set<string>();
-    for (const input of inputs) {
-      const sku = normalizeSku(input.sku);
-      const barcode = normalizeBarcode(input.barcode);
-      const productId = Crypto.randomUUID();
-      const openingStock = input.openingStock ?? 0;
-      if (sku) {
-        const key = sku.toLocaleUpperCase('en-US');
-        if (seenSkus.has(key)) throw new Error('duplicate_import_sku');
-        seenSkus.add(key);
-        const existing = await transaction.getFirstAsync<{ id: string }>(
-          'SELECT id FROM products WHERE sku = ? COLLATE NOCASE LIMIT 1', sku,
-        );
-        if (existing) throw new Error('duplicate_existing_sku');
-      }
-      if (barcode) {
-        const key = barcode.toLocaleUpperCase('en-US');
-        if (seenBarcodes.has(key)) throw new Error('duplicate_import_barcode');
-        seenBarcodes.add(key);
-        const existing = await transaction.getFirstAsync<{ id: string }>('SELECT id FROM products WHERE barcode = ? COLLATE NOCASE LIMIT 1', barcode);
-        if (existing) throw new Error('duplicate_existing_barcode');
-      }
-      await transaction.runAsync(
-        `INSERT INTO products (id, sku, barcode, name, description, cost_cents, price_cents, stock_quantity, minimum_stock, unit_name, sale_unit_name, sale_unit_factor, sale_unit_price_cents)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        productId,
-        sku,
-        barcode,
-        input.name.trim(),
-        input.description.trim(),
-        input.costCents,
-        input.priceCents,
-        openingStock,
-        input.minimumStock,
-        input.unitName,
-        input.saleUnitName,
-        input.saleUnitFactor,
-        input.saleUnitPriceCents,
-      );
-      if (openingStock > 0) await transaction.runAsync(
-        `INSERT INTO inventory_movements (id, product_id, kind, quantity_delta, reference_id, reason, created_by)
-         VALUES (?, ?, 'adjustment', ?, ?, 'Existencia inicial', ?)`,
-        Crypto.randomUUID(), productId, openingStock, productId, createdBy,
-      );
+export type ImportPreview = { id: string | null; name: string; oldCost: number; oldPrice: number; nextCost: number; nextPrice: number };
+export async function previewProductImport(db: SQLiteDatabase, inputs: ProductInput[], mode: 'new'|'update'): Promise<ImportPreview[]> {
+  const seen = new Set<string>(); const targets = new Set<string>(); const preview: ImportPreview[]=[];
+  for (const input of inputs) {
+    const sku=normalizeSku(input.sku), barcode=normalizeBarcode(input.barcode);
+    for(const key of [sku?`sku:${sku.toUpperCase()}`:'',barcode?`barcode:${barcode.toUpperCase()}`:''].filter(Boolean)){if(seen.has(key))throw new Error('Hay claves o códigos repetidos en el archivo.');seen.add(key);}
+    const matches=await db.getAllAsync<{id:string;name:string;cost_cents:number;price_cents:number}>("SELECT id,name,cost_cents,price_cents FROM products WHERE (sku IS NOT NULL AND sku=? COLLATE NOCASE) OR (barcode IS NOT NULL AND barcode=? COLLATE NOCASE)",sku,barcode);
+    if(matches.length>1)throw new Error(`SKU y código de barras identifican productos distintos: ${input.name}.`);
+    const found=matches[0];
+    if(mode==='new'&&found)throw new Error(`Ya existe ${found.name}. Usa el modo actualizar.`);
+    if(mode==='update'&&!found)throw new Error(`No se encontró ${input.name} por SKU o código. Usa el modo nuevos para agregarlo.`);
+    if(found&&targets.has(found.id))throw new Error(`Varias filas intentan actualizar ${found.name}.`);
+    if(found)targets.add(found.id);
+    const nextCost=mode==='update'&&input.updateCost===false?found.cost_cents:input.costCents;
+    if(!Number.isSafeInteger(nextCost)||nextCost<0||!Number.isSafeInteger(input.priceCents)||input.priceCents<=0)throw new Error('Revisa los costos y precios del archivo.');
+    preview.push({id:found?.id??null,name:found?.name??input.name,oldCost:found?.cost_cents??0,oldPrice:found?.price_cents??0,nextCost,nextPrice:input.priceCents});
+  }
+  return preview;
+}
+export async function importProducts(db: SQLiteDatabase, inputs: ProductInput[], createdBy='Administrador', actorId?:string, mode:'new'|'update'='new', expected?:ImportPreview[]):Promise<void>{
+ if(!inputs.length)return;
+ await db.withExclusiveTransactionAsync(async txn=>{
+  const preview=await previewProductImport(txn,inputs,mode);
+  if(expected&&JSON.stringify(expected)!==JSON.stringify(preview))throw new Error('El catálogo cambió. Revisa de nuevo la vista previa.');
+  for(let index=0;index<inputs.length;index++){
+    const input=inputs[index],row=preview[index];
+    if(row.id){
+      await txn.runAsync("UPDATE products SET cost_cents=?,price_cents=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",row.nextCost,row.nextPrice,row.id);
+      await recordAuditEvent(txn,{actor:{id:actorId,name:createdBy},action:'Precios importados',entityType:'Producto',entityId:row.id,summary:`${row.name}: costo ${row.oldCost} → ${row.nextCost}; precio ${row.oldPrice} → ${row.nextPrice}`});
+    }else{
+      const id=Crypto.randomUUID();
+      await txn.runAsync('INSERT INTO products(id,sku,barcode,name,description,cost_cents,price_cents,stock_quantity,minimum_stock,unit_name,sale_unit_name,sale_unit_factor,sale_unit_price_cents) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',id,normalizeSku(input.sku),normalizeBarcode(input.barcode),input.name.trim(),input.description.trim(),input.costCents,input.priceCents,input.openingStock??0,input.minimumStock,input.unitName,input.saleUnitName,input.saleUnitFactor,input.saleUnitPriceCents);
+      await saveProductExtras(txn,id,input);
+      if(input.openingStock)await txn.runAsync("INSERT INTO inventory_movements(id,product_id,kind,quantity_delta,reference_id,reason,created_by) VALUES(?,?,'adjustment',?,?,'Existencia inicial importada',?)",Crypto.randomUUID(),id,input.openingStock,id,createdBy);
     }
-    await recordAuditEvent(transaction, { actor: { id: actorId, name: createdBy }, action: 'Catálogo importado', entityType: 'Producto', summary: `${inputs.length} productos importados.` });
-  });
+  }
+  await recordAuditEvent(txn,{actor:{id:actorId,name:createdBy},action:'Catálogo importado',entityType:'Producto',summary:`${inputs.length} filas · ${mode==='update'?'actualización de costos/precios; existencias conservadas':'productos nuevos'}`});
+ });
 }
 
 export async function updateProduct(db: SQLiteDatabase, id: string, input: ProductInput, updatedBy = 'Administrador', actorId?: string): Promise<void> {
@@ -177,6 +172,7 @@ export async function updateProduct(db: SQLiteDatabase, id: string, input: Produ
       normalizeSku(input.sku), normalizeBarcode(input.barcode), input.name.trim(), input.description.trim(), input.costCents, input.priceCents,
       input.minimumStock, input.unitName, input.saleUnitName, input.saleUnitFactor, input.saleUnitPriceCents, id,
     );
+    await saveProductExtras(txn,id,input);
     await recordAuditEvent(txn, { actor: { id: actorId, name: updatedBy }, action: 'Producto actualizado', entityType: 'Producto', entityId: id, summary: input.name.trim() });
   });
 }

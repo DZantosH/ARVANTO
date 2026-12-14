@@ -1,24 +1,27 @@
 import { useCallback, useState, useMemo } from 'react';
 import { ScrollView, StyleSheet, Text, View, Pressable, RefreshControl } from 'react-native';
-import { Link, type Href, useFocusEffect } from '@/src/navigation/navigation';
+import { Link, router, type Href, useFocusEffect } from '@/src/navigation/navigation';
 import { useSQLiteContext } from '@/src/native/database';
 import { getDashboardSummary, type DashboardSummary } from '@/src/database/dashboardRepository';
 import { formatCurrencyFromCents } from '@/src/domain/money';
 import { useAppTheme } from '@/src/ui/ThemeProvider';
 import { SectionHeading, StatusPill } from '@/components/SectionHeading';
+import { getBusinessSettings } from '@/src/database/settingsRepository';
 import { useAuth } from '@/src/ui/AuthProvider';
+import { ProfileButton } from '@/components/ProfileButton';
 
 export default function DashboardScreen() {
   const { theme, styles } = useThemeStyles();
   const { user } = useAuth();
   const db = useSQLiteContext();
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [businessName, setBusinessName] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
 
   const loadSummary = useCallback(async () => {
     try {
-      setSummary(await getDashboardSummary(db));
+      const [data, settings] = await Promise.all([getDashboardSummary(db), getBusinessSettings(db)]); setSummary(data); setBusinessName(settings.business_name);
       setError('');
     } catch {
       setError('No se pudo leer la información local. Intenta actualizar.');
@@ -36,11 +39,11 @@ export default function DashboardScreen() {
   return (
     <ScrollView style={styles.page} contentContainerStyle={styles.content} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} tintColor={theme.colors.primary} />}>
       <View style={styles.topline}>
-        <View>
-          <Text style={styles.eyebrow}>FERREPOS · LOCAL</Text>
+        <View style={styles.headerCopy}>
+          <Text style={styles.eyebrow}>{businessName || 'Mi negocio'} · LOCAL</Text>
           <Text style={styles.title}>Buen día</Text>
         </View>
-        <View style={styles.avatar}><Text style={styles.avatarText}>F</Text></View>
+        <ProfileButton />
       </View>
 
       <View style={styles.hero}>
@@ -54,22 +57,18 @@ export default function DashboardScreen() {
 
       <View style={styles.sectionTitleRow}><SectionHeading title="Tu operación" /><StatusPill label="Datos locales" /></View>
       <View style={styles.metricRow}>
-        <View style={styles.metricCard}><Text style={styles.metricLabel}>Caja</Text><Text style={styles.metricValue}>{summary?.cashOpen ? 'Abierta' : 'Cerrada'}</Text><Text style={styles.metricHint}>{summary?.cashOpen ? 'Turno en curso' : 'Sin turno activo'}</Text></View>
-        <View style={styles.metricCard}><Text style={styles.metricLabel}>Stock bajo</Text><Text style={styles.metricValue}>{summary?.lowStockCount ?? '—'}</Text><Text style={styles.metricHint}>Productos por revisar</Text></View>
+        <Pressable accessibilityRole="button" accessibilityLabel="Abrir caja" onPress={() => router.push('/cash' as Href)} style={styles.metricCard}><Text style={styles.metricLabel}>Caja</Text><Text style={styles.metricValue}>{summary?.cashOpen ? 'Abierta' : 'Cerrada'}</Text><Text style={styles.metricHint}>{summary?.cashOpen ? 'Turno en curso' : 'Sin turno activo'}</Text></Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel="Revisar stock bajo" disabled={user?.role === 'cashier'} onPress={() => router.push('/inventory' as Href)} style={styles.metricCard}><Text style={styles.metricLabel}>Stock bajo</Text><Text style={styles.metricValue}>{summary?.lowStockCount ?? '—'}</Text><Text style={styles.metricHint}>{user?.role === 'cashier' ? 'Solicita revisión al encargado' : 'Productos por revisar'}</Text></Pressable>
       </View>
 
-      <View style={styles.quickTitle}><SectionHeading title="Accesos rápidos" /></View>
+      <View style={styles.quickTitle}><SectionHeading title="Módulos del negocio" /></View>
       <View style={styles.quickGrid}>
-        <QuickAction icon="＋" title="Nueva venta" href={'/sale' as Href} />
-        <QuickAction icon="▦" title="Productos" href={'/products' as Href} />
         <QuickAction icon="♙" title="Clientes y crédito" href={'/customers' as Href} />
         {user?.role !== 'cashier' ? <>
-          <QuickAction icon="↕" title="Inventario" href={'/inventory' as Href} />
-          <QuickAction icon="↧" title="Compras" href={'/purchases' as Href} />
+          <QuickAction icon="↕" title="Inventario y conteo físico" href={'/inventory' as Href} />
+          <QuickAction icon="↧" title="Compras y proveedores" href={'/purchases' as Href} />
           <QuickAction icon="▤" title="Reportes" href={'/reports' as Href} />
         </> : null}
-        <QuickAction icon="◷" title="Corte de caja" href={'/cash' as Href} />
-        <QuickAction icon="↥" title="Respaldos" href={'/backup' as Href} />
       </View>
 
       {error ? <Pressable onPress={() => void loadSummary()}><Text style={styles.error}>{error} · Toca para reintentar</Text></Pressable> : null}
@@ -92,8 +91,7 @@ function useThemeStyles() {
   topline: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 },
   eyebrow: { color: theme.colors.primaryText, fontSize: 11, letterSpacing: 1.6, fontWeight: '800' },
   title: { color: theme.colors.text, fontSize: 29, fontWeight: '800', marginTop: 5 },
-  avatar: { width: 44, height: 44, borderRadius: theme.radius.control, backgroundColor: theme.colors.primarySoft, alignItems: 'center', justifyContent: 'center' },
-  avatarText: { color: theme.colors.primaryText, fontWeight: '800', fontSize: 18 },
+  headerCopy: { flex: 1, marginRight: 12 },
   hero: { padding: 22, backgroundColor: theme.colors.dark, borderRadius: theme.radius.control, overflow: 'hidden' },
   heroIcon: { position: 'absolute', right: 19, top: 14 },
   heroIconText: { color: theme.colors.accent, fontSize: 27 },

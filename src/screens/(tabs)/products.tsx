@@ -6,6 +6,8 @@ import { ProductImportModal } from '@/components/ProductImportModal';
 import { useAppTheme } from '@/src/ui/ThemeProvider';
 import { createProduct, searchProducts, setProductActive, updateProduct, type Product, type ProductInput, type ProductStatusFilter } from '@/src/database/productsRepository';
 import { formatCurrencyFromCents } from '@/src/domain/money';
+import { CatalogFilters } from '@/components/CatalogFilters';
+import { CatalogTools } from '@/components/CatalogTools';
 import { useAuth } from '@/src/ui/AuthProvider';
 
 const filters: { id: ProductStatusFilter; label: string }[] = [
@@ -20,6 +22,8 @@ export default function ProductsScreen() {
   const canEdit = user?.role !== 'cashier';
   const db = useSQLiteContext();
   const [query, setQuery] = useState('');
+  const [filterRevision,setFilterRevision]=useState(0);
+  const [category,setCategory]=useState('');const [brand,setBrand]=useState('');const [tools,setTools]=useState(false);
   const [status, setStatus] = useState<ProductStatusFilter>('active');
   const [items, setItems] = useState<Product[]>([]);
   const [total, setTotal] = useState(0);
@@ -34,9 +38,9 @@ export default function ProductsScreen() {
   const loadFirstPage = useCallback(async () => {
     setLoading(true);
     try {
-      const page = await searchProducts(db, query, status);
+      const page = await searchProducts(db, query, status,0,category,brand);
       setItems(page.items);
-      setTotal(page.total);
+      setTotal(page.total);setFilterRevision(value=>value+1);
       setError('');
     } catch {
       setError('No se pudo cargar el catálogo local. Intenta actualizar.');
@@ -44,7 +48,7 @@ export default function ProductsScreen() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [db, query, status]);
+  }, [db, query, status,category,brand]);
 
   useEffect(() => {
     const timer = setTimeout(() => void loadFirstPage(), query ? 180 : 0);
@@ -60,7 +64,7 @@ export default function ProductsScreen() {
     if (loading || loadingMore || items.length >= total) return;
     setLoadingMore(true);
     try {
-      const page = await searchProducts(db, query, status, items.length);
+      const page = await searchProducts(db, query, status, items.length,category,brand);
       setItems((previous) => [...previous, ...page.items]);
     } catch {
       setError('No se pudieron cargar más productos. Intenta actualizar.');
@@ -124,6 +128,8 @@ export default function ProductsScreen() {
         {query ? <Pressable accessibilityRole="button" accessibilityLabel="Limpiar búsqueda" onPress={() => setQuery('')}><Text style={styles.clearSearch}>×</Text></Pressable> : null}
       </View>
 
+      <CatalogFilters category={category} brand={brand} onChange={(c,b)=>{setCategory(c);setBrand(b);}} revision={filterRevision} />
+      {canEdit?<Pressable onPress={()=>setTools(true)} style={styles.importButton}><Text style={styles.importText}>Precios masivos y exportación</Text></Pressable>:null}
       <View style={styles.filterRow}>
         {filters.map((filter) => (
           <Pressable key={filter.id} accessibilityRole="button" accessibilityState={{ selected: status === filter.id }} onPress={() => setStatus(filter.id)} style={[styles.filterChip, status === filter.id && styles.filterChipSelected]}>
@@ -151,6 +157,7 @@ export default function ProductsScreen() {
         ) : <View style={styles.listEnd} />}
       />
 
+      {tools?<CatalogTools onClose={()=>setTools(false)} onChanged={loadFirstPage}/>:null}
       {formVisible ? <ProductFormModal
         visible={formVisible}
         product={selectedProduct}
@@ -179,7 +186,7 @@ function ProductRow({ product, canEdit, onPress }: { product: Product; canEdit: 
         </View>
         <Text style={styles.productPrice}>{formatCurrencyFromCents(product.price_cents)}</Text>
       </View>
-      {product.description ? <Text style={styles.description} numberOfLines={2}>{product.description}</Text> : null}
+      {product.category||product.brand||product.location?<Text style={styles.description}>{[product.category,product.brand,product.location].filter(Boolean).join(' · ')}</Text>:null}{product.description ? <Text style={styles.description} numberOfLines={2}>{product.description}</Text> : null}
       <View style={styles.productBottom}>
         <Text style={styles.stockText}>Existencia <Text style={styles.stockStrong}>{product.stock_quantity} {product.unit_name}</Text></Text>
         <View style={styles.badges}>

@@ -1,16 +1,17 @@
 import { useCallback, useState } from 'react';
+import { ProductPicker } from '@/components/ProductPicker';
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { router, useFocusEffect, type Href } from '@/src/navigation/navigation';
 import { useSQLiteContext } from '@/src/native/database';
 import { useAppTheme } from '@/src/ui/ThemeProvider';
 import { useAuth } from '@/src/ui/AuthProvider';
-import { adjustInventory, getActiveProductOptions, getInventoryMovements, getLowStockProducts, type InventoryMovement, type ProductOption } from '@/src/database/businessRepository';
+import { adjustInventory, getInventoryMovements, getLowStockProducts, type InventoryMovement, type ProductOption } from '@/src/database/businessRepository';
 
 export default function InventoryScreen() {
   const { theme } = useAppTheme();
   const { user } = useAuth();
   const db = useSQLiteContext();
-  const [products, setProducts] = useState<ProductOption[]>([]);
+  const [revision, setRevision] = useState(0);
   const [movements, setMovements] = useState<InventoryMovement[]>([]);
   const [lowStock, setLowStock] = useState<Awaited<ReturnType<typeof getLowStockProducts>>>([]);
   const [selected, setSelected] = useState<ProductOption | null>(null);
@@ -33,8 +34,8 @@ export default function InventoryScreen() {
     actionButton: { minHeight: 50, marginBottom: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.colors.primarySoft, borderColor: theme.colors.border, borderWidth: 1, borderRadius: theme.radius.control },
     actionText: { color: theme.colors.primaryText, fontWeight: '800' },
   });
-  const refresh = useCallback(async () => { const [productOptions, recent, alerts] = await Promise.all([getActiveProductOptions(db), getInventoryMovements(db), getLowStockProducts(db)]); setProducts(productOptions); setMovements(recent); setLowStock(alerts); }, [db]);
-  useFocusEffect(useCallback(() => { void refresh(); }, [refresh]));
+  const refresh = useCallback(async () => { const [recent, alerts] = await Promise.all([getInventoryMovements(db), getLowStockProducts(db)]); setRevision((value) => value + 1); setMovements(recent); setLowStock(alerts); }, [db]);
+  useFocusEffect(useCallback(() => { void refresh().catch(() => setError('No se pudo cargar la información. Vuelve a abrir esta pantalla.')); }, [refresh]));
   const submit = async () => {
     if (!selected) { setError('Selecciona un producto.'); return; }
     const delta = Number(quantity.replace(',', '.'));
@@ -50,8 +51,9 @@ export default function InventoryScreen() {
     <Text style={styles.section}>Alertas de stock bajo · {lowStock.length}</Text>
     {lowStock.length ? lowStock.slice(0, 8).map((product) => <View key={product.id} style={styles.alertCard}><Text style={styles.alertText}>{product.name} · quedan {product.stock_quantity} {product.unit_name} · mínimo {product.minimum_stock} {product.unit_name}</Text></View>) : <Text style={styles.body}>No hay productos bajo el mínimo configurado.</Text>}
     <Text style={styles.section}>1. Selecciona el producto</Text>
-    {products.map((product) => <Pressable key={product.id} onPress={() => setSelected(product)} style={[styles.card, selected?.id === product.id && styles.picked]}><View style={styles.row}><Text style={styles.name}>{product.name}{product.sku ? ` · ${product.sku}` : ''}</Text><Text style={styles.qty}>{product.stock_quantity} {product.unit_name}</Text></View></Pressable>)}
+    <ProductPicker onSelect={setSelected} selectedId={selected?.id} revision={revision} />
     <Text style={styles.section}>2. Captura el ajuste</Text>
+    <Text style={styles.body}>{selected ? `Producto seleccionado: ${selected.name} · ${selected.stock_quantity} ${selected.unit_name}` : 'Selecciona un producto del catálogo.'}</Text>
     <TextInput accessibilityLabel="Ajuste de existencia" value={quantity} onChangeText={setQuantity} placeholder={`Cantidad en ${selected?.unit_name ?? 'unidad base'}: positiva entra, negativa sale`} placeholderTextColor={theme.colors.muted} keyboardType="decimal-pad" style={styles.input} />
     <TextInput accessibilityLabel="Motivo del ajuste" value={reason} onChangeText={setReason} placeholder="Motivo del ajuste" placeholderTextColor={theme.colors.muted} maxLength={160} style={styles.input} />
     {error ? <Text style={styles.error}>{error}</Text> : null}
